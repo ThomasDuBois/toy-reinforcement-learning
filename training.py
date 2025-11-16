@@ -25,8 +25,8 @@ def main() -> None:
     os.makedirs("models", exist_ok=True)
 
     # Create a few models with different random initial networks
-    NUM_MODELS = 2
-    models: List[Model] = [Model(TicTacToe) for _ in range(NUM_MODELS)]
+    NUM_MODELS = 4
+    models: List[Model] = [Model(TicTacToe, 64) for _ in range(NUM_MODELS)]
 
     wins = 0
     loss = 0
@@ -46,12 +46,14 @@ def main() -> None:
             players = [models[idx_a], models[idx_b]]
 
             turn = 0
+            learning = (wins+draw+loss) % 1000 != 0
+
             # Play until win or draw
             while True:
                 current_player = players[turn]
-                idx=current_player.make_move(game, learning=True)
+                idx=current_player.make_move(game, learning=learning)
 
-                if (wins+draw+loss) % 1000 == 0:
+                if not learning:
                     print(idx)
                     game.pretty_print()
                 score = float(game.score())
@@ -63,15 +65,18 @@ def main() -> None:
                         wins += 1
                     elif score < 0.0:
                         loss += 1
-                    else: draw += 1
-
+                    else:
+                        draw += 1
+                    players[turn].train(score)
+                    players[1-turn].train(-score)
+                    
                     if (wins+loss+draw) % 100 == 0:
                         print((wins,draw,loss), flush=True)
                     break
 
                 # Switch player
                 turn = 1 - turn
-
+                
     except KeyboardInterrupt:
         # On Ctrl-C, save all models quietly
         for i, m in enumerate(models):

@@ -21,61 +21,59 @@ class _Net(nn.Module):
         super().__init__()
         self.fc1 = nn.Linear(input_dim, hidden)
         self.fc2 = nn.Linear(hidden, hidden)
+        self.fc3 = nn.Linear(hidden, hidden)
         self.fc_out = nn.Linear(hidden, moves + 1)
 
     def forward(self, x: Tensor) -> Tensor:
         h = torch.relu(self.fc1(x))
         h = torch.relu(self.fc2(h))
+        h = torch.relu(self.fc3(h))
         return self.fc_out(h)  # (B, moves + 1)
-
 
 class Model:
     """
-    Very simple Monte Carlo policy-gradient model.
+    Monte Carlo policy gradient + value regression with exponentially decaying
+    weights back through this model's moves in the game.
 
-    - Net sizes from game_cls.states / game_cls.moves.
-    - Outputs:
-        first moves -> policy logits
-        last        -> value logit (we ignore it for now)
-
-    Training rule:
-
-      * During the game:
-          - For each move this model makes, store (state, action_idx).
-
-      * When the game ends and game.score() != 0:
-          - Let R = game.score()   (reward from the perspective of the
-                                   player who just moved).
-          - For every stored (state, action_idx) in this model's episode:
-                policy_loss = -R * log_prob(action_idx | state)
-            No TD, no value loss.
-      * If game.score() == 0 (tie or ongoing): do nothing.
-
-    This matches: "only penalize a loss and benefit a win when the game ends;
-    do nothing otherwise".
+    - On each of THIS model's turns, store (state, action_idx) in _episode.
+    - When the game ends with result R for THIS player:
+        * Let the episode have N steps (for this player).
+        * For step j in [0..N-1] (chronological):
+              distance_from_end = N - 1 - j
+              weight_j = (2/3)^distance_from_end
+          Then:
+              value_loss  +=   weight_j * (V(s_j) - R)^2
+              policy_loss += - weight_j * A_j * log_prob(a_j | s_j),
+              where:
+                  A_j = R - V(s_j) for wins/losses,
+                  A_j = 0 for ties (R = 0), so policy is unchanged on ties.
     """
 
     def __init__(
         self,
         game_cls: Type,
+        hidden: int = 16,
         weights_path: Optional[str] = None,
         lr: float = 1e-3,
+        value_coef: float = 1.0,
         temperature: float = 1.0,
         device: Optional[str] = None,
     ) -> None:
         self.game_cls = game_cls
         self.states = int(game_cls.states)
         self.moves = int(game_cls.moves)
+        self.value_coef = value_coef
         self.temperature = temperature
 
+        # Choose device
         if device is None:
-            device = "cpu"
+            device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
 
-        self.net = _Net(self.states, self.moves).to(self.device)
+        self.net = _Net(self.states, self.moves, hidden).to(self.device)
         self.optim = torch.optim.Adam(self.net.parameters(), lr=lr)
 
-        # Per-episode buffer of (state, action_idx) for THIS model
+        # Episode buffer of (state, action_idx) for THIS model
         self._episode: List[Tuple[Sequence[float], int]] = []
 
         if weights_path is not None:
@@ -93,9 +91,9 @@ class Model:
     @torch.no_grad()
     def predict(self, game_state: Sequence[float]) -> tuple[list[float], float]:
         """
-        Inference-only: (move_scores, dummy_value)
+        Inference-only: (move_scores, value)
         move_scores: list length `moves`, each in [0,1] (sigmoid of logits)
-        value: float (tanh of value logit), not used for training yet.
+        value: float in [-1,1] (tanh of value logit)
         """
         self.net.eval()
         x = self._state_to_tensor(game_state)
@@ -111,73 +109,106 @@ class Model:
     # ---------------------------------------------------------------
     def make_move(self, game, learning: bool = True) -> None:
         """
-        One step:
+        One step for THIS model:
 
           - Observe current state s.
           - Sample an action a ~ softmax(policy_logits / temperature).
           - Apply move.
-          - If learning:
-              * store (s, a) in self._episode
-              * if game.score() != 0 after the move, perform a Monte Carlo
-                REINFORCE update over the whole episode using R = game.score().
+          - Record (s, a) in this model's episode buffer.
+          - The actual update happens when the game ends (train(R)).
         """
         state_before = list(game.game_state)
 
         x = self._state_to_tensor(state_before)
+        self.net.eval()
         out = self.net(x)[0]  # (moves+1,)
-        policy_logits = out[:-1]  # (moves,)
-        # value_logit = out[-1]   # unused for training
+        policy_logits = out[:-1]   # (moves,)
 
-        # Softmax sampling with temperature
-        logits = policy_logits / max(self.temperature, 1e-6)
-        probs = torch.softmax(logits, dim=0)  # (moves,)
-
-        action_idx = int(torch.multinomial(probs, num_samples=1).item())
-
+        if learning:
+            # Softmax sampling with temperature
+            logits = policy_logits / max(self.temperature, 1e-6)
+            probs = torch.softmax(logits, dim=0)
+            action_idx = int(torch.multinomial(probs, num_samples=1).item())
+        else:
+            # Greedy choice at eval time
+            action_idx = int(torch.argmax(policy_logits).item())
+        
         # One-hot actions for the game
         actions = [0.0] * self.moves
         actions[action_idx] = 1.0
         game.move(actions)
 
-        if not learning:
-            return
 
-        # Record this step for this model
-        self._episode.append((state_before, action_idx))
+        if learning:
+            # Record this step for this model
+            self._episode.append((state_before, action_idx))
+        return (policy_logits, out[-1])
 
-        # Check if the game has ended
-        gscore = float(game.score())  # should be reward for the player who just moved
-        if gscore == 0.0:
-            # Tie or ongoing -> no training at this step
-            return
+    def train(self, R):
+        """
+        Call this once after the game ends, from THIS player's perspective.
 
-        # Game ended with a win or a loss for the player who just moved
-        R = gscore  # +1 for win, -1 for loss (by contract of BaseGame.score)
-
-        # Monte Carlo REINFORCE over the whole episode for this model
+        R should be:
+          +1 for a win,
+           0 for a tie,
+          -1 for a loss.
+        """
         if self._episode:
+            self.net.train()
+
+            N = len(self._episode)
             states = [s for (s, _) in self._episode]
             actions_idx = [a for (_, a) in self._episode]
 
-            x_batch = self._state_to_tensor(states)          # (N, states)
-            out_batch = self.net(x_batch)                    # (N, moves+1)
-            logits_batch = out_batch[:, :self.moves]         # (N, moves)
+            # Build exponentially decaying weights: w_j = (2/3)^d,
+            # where d = distance_from_end = N-1-j
+            weights = []
+            for j in range(N):
+                d = N - 1 - j
+                w = (2.0 / 3.0) ** d
+                weights.append(w)
+            weights_tensor = torch.tensor(weights, dtype=torch.float32, device=self.device)
+
+            # Normalize so the average weight is 1 (stabilizes effective LR)
+            weights_tensor = weights_tensor / weights_tensor.mean()
+
+            x_batch = self._state_to_tensor(states)           # (N, states)
+            out_batch = self.net(x_batch)                     # (N, moves+1)
+            logits_batch = out_batch[:, :self.moves]          # (N, moves)
+            value_logits = out_batch[:, self.moves]           # (N,)
+            values = torch.tanh(value_logits)                 # (N,)
 
             log_probs_batch = F.log_softmax(logits_batch, dim=1)  # (N, moves)
             idx_tensor = torch.tensor(actions_idx, dtype=torch.long, device=self.device)
-            chosen_logp = log_probs_batch[torch.arange(len(actions_idx), device=self.device), idx_tensor]
+            chosen_logp = log_probs_batch[
+                torch.arange(N, device=self.device),
+                idx_tensor,
+            ]  # (N,)
 
             R_tensor = torch.tensor(R, dtype=torch.float32, device=self.device)
-            # same R for all steps in this episode
-            policy_loss = -R_tensor * chosen_logp.mean()
+
+            # Value loss: weighted MSE toward R
+            value_loss = (weights_tensor * (values - R_tensor).pow(2)).mean()
+
+            # Advantage-based policy gradient, preserving "no policy update on ties".
+            if float(R) == 0.0:
+                # Tie: only train the value function toward 0; policy unchanged
+                advantage = torch.zeros_like(values)
+            else:
+                # Win/loss: advantage = R - V(s), but don't backprop through V
+                advantage = R_tensor - values.detach()
+
+            # Policy loss: weighted REINFORCE using the advantage
+            policy_loss = -(weights_tensor * (advantage * chosen_logp)).mean()
+
+            loss = self.value_coef * value_loss + policy_loss
 
             self.optim.zero_grad()
-            policy_loss.backward()
+            loss.backward()
             self.optim.step()
 
         # Clear the episode buffer for the next game
         self._episode.clear()
-        return probs
 
     def reset_episode(self) -> None:
         """
@@ -195,8 +226,9 @@ class Model:
             "moves": self.moves,
         }
         torch.save(data, path)
-
-    def load(self, path: str) -> None:
-        data = torch.load(path, map_location=self.device)
-        state_dict = data.get("state_dict", data)
-        self.net.load_state_dict(state_dict)
+        
+        def load(self, path: str) -> None:
+            data = torch.load(path, map_location=self.device)
+            state_dict = data.get("state_dict", data)
+            self.net.load_state_dict(state_dict)
+    
